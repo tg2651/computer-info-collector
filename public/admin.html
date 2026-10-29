@@ -131,6 +131,12 @@
   .table-scroll { overflow-x: auto; max-width: 100%; }
   .modal table.inner th { position: static; }
   .modal table.inner tr:hover td { background: none; }
+  /* 本次上报相比上次有变化的字段：红框标注 */
+  .chg { display: inline-block; border: 1.5px solid #e5484d; border-radius: 5px; padding: 0 5px; background: #fff5f5; }
+  .info-item.chg-item { border: 1.5px solid #e5484d; border-radius: 8px; background: #fff5f5; padding: 6px 10px; }
+  .chg-old { display: block; font-size: 11.5px; color: #c0393f; margin-top: 3px; word-break: break-all; font-weight: 400; }
+  .chg-tip { background: #fff5f5; border: 1px solid #f3c2c4; color: #b33; border-radius: 8px; padding: 10px 14px; font-size: 13px; margin-bottom: 14px; }
+  .chg-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #e5484d; margin-left: 6px; vertical-align: middle; }
 </style>
 </head>
 <body>
@@ -253,6 +259,31 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&
 const na = (v) => esc(v) || '—';
 const naHtml = (v) => esc(v) || '<span style="color:#b6c6d9">—</span>';
 
+// ---------- 信息变化标注 ----------
+// r.changes: [{field,label,old,new}]，来自服务端对上次上报的对比
+function chgList(r) { return (r && Array.isArray(r.changes)) ? r.changes : []; }
+function chgFields(r, fields) {
+  return chgList(r).filter(c => (Array.isArray(fields) ? fields : [fields]).includes(c.field));
+}
+function chgWrap(r, fields, html) {
+  const hits = chgFields(r, fields);
+  if (!hits.length) return html;
+  const tip = hits.map(c => `${c.label}：${c.old || '空'}`).join('；');
+  return `<span class="chg" title="上次上报：${esc(tip)}">${html}</span>`;
+}
+function chgDot(r, fields) {
+  return chgFields(r, fields).length ? '<span class="chg-dot" title="本次上报有变化"></span>' : '';
+}
+// 详情弹窗的一行信息，有变化时整行红框并附上次值
+function infoItem(d, label, fields, valueHtml) {
+  const hits = chgFields(d, fields);
+  const cls = hits.length ? 'info-item chg-item' : 'info-item';
+  const oldHtml = hits.length
+    ? `<span class="chg-old">上次：${esc(hits.map(c => `${c.label} ${c.old || '空'}`).join('；'))}</span>`
+    : '';
+  return `<div class="${cls}"><span class="label">${label}</span><span class="value">${valueHtml}${oldHtml}</span></div>`;
+}
+
 // 统一请求封装：自动带 cookie；401（未登录/过期）跳转登录页
 async function api(url, options) {
   const r = await fetch(url, options);
@@ -282,16 +313,16 @@ function render(list) {
       <td><input type="checkbox" class="row-chk" data-id="${r.id}"></td>
       <td>${r.status === 'submitted' ? '<span class="badge submitted">已提交</span>' : '<span class="badge pending">待提交</span>'}</td>
       <td>${esc(r.reported_at)}</td>
-      <td><b>${naHtml(r.hostname)}</b></td>
-      <td class="wrap">${naHtml(r.brand)} ${naHtml(r.model)}</td>
-      <td><span class="badge ${typeCls}">${esc(r.device_type) || '未知'}</span></td>
-      <td class="wrap">${naHtml(r.os_version)}</td>
-      <td>${naHtml(r.logged_user)}</td>
+      <td><b>${chgWrap(r, 'hostname', naHtml(r.hostname))}</b>${chgDot(r, 'hostname')}</td>
+      <td class="wrap">${chgWrap(r, ['brand', 'model'], `${naHtml(r.brand)} ${naHtml(r.model)}`)}</td>
+      <td><span class="badge ${typeCls}">${esc(r.device_type) || '未知'}</span>${chgDot(r, 'device_type')}</td>
+      <td class="wrap">${chgWrap(r, 'os_version', naHtml(r.os_version))}</td>
+      <td>${chgWrap(r, 'logged_user', naHtml(r.logged_user))}</td>
       <td>${r.user_name ? `<b>${esc(r.user_name)}</b>` : '<span style="color:#b6c6d9">—</span>'}</td>
       <td>${r.department ? esc(r.department) : '<span style="color:#b6c6d9">—</span>'}</td>
       <td>${naHtml(r.ip)}</td>
-      <td>${naHtml(r.memory_total_gb)} GB</td>
-      <td>${r.disk_count}</td>
+      <td>${chgWrap(r, 'memory_total_gb', `${naHtml(r.memory_total_gb)} GB`)}</td>
+      <td>${r.disk_count}${chgDot(r, 'disk')}</td>
       <td>${r.software_count}</td>
       <td class="nowrap">
         <button class="link-btn" onclick="openDetail(${r.id})">详情</button>
@@ -577,30 +608,36 @@ async function openDetail(id) {
        <tbody>${extraRows}</tbody></table>`
     : '';
 
+  const changes = chgList(d);
+  const chgTip = changes.length
+    ? `<div class="chg-tip">本次上报相比上次检测到 <b>${changes.length}</b> 项信息变化：${changes.map(c => esc(c.label)).join('、')}（红框内为当前值，下方小字为上次值）</div>`
+    : '';
+
   $('modal-body').innerHTML = `
+    ${chgTip}
     <div class="section-title">基本信息</div>
     <div class="info-grid">
       <div class="info-item"><span class="label">状态</span><span class="value">${d.status === 'submitted' ? '<span class="badge submitted">已提交</span>' : '<span class="badge pending">待提交</span>'}</span></div>
-      <div class="info-item"><span class="label">设备类型</span><span class="value">${esc(d.device_type) || '—'}</span></div>
+      ${infoItem(d, '设备类型', 'device_type', esc(d.device_type) || '—')}
       <div class="info-item"><span class="label">上报时间</span><span class="value">${esc(d.reported_at)}</span></div>
       <div class="info-item"><span class="label">提交时间</span><span class="value">${esc(d.submitted_at) || '—'}</span></div>
-      <div class="info-item"><span class="label">品牌型号</span><span class="value">${esc(d.brand)} ${esc(d.model)}</span></div>
-      <div class="info-item"><span class="label">设备序列号</span><span class="value">${esc(d.serial) || '—'}</span></div>
-      <div class="info-item"><span class="label">主机名</span><span class="value">${esc(d.hostname)}</span></div>
-      <div class="info-item"><span class="label">操作系统</span><span class="value">${esc(d.os_version)}（${esc(d.os_build)}）</span></div>
-      <div class="info-item"><span class="label">CPU</span><span class="value">${esc(d.cpu) || '—'}</span></div>
-      <div class="info-item"><span class="label">当前登录用户</span><span class="value">${esc(d.logged_user) || '—'}</span></div>
+      ${infoItem(d, '品牌型号', ['brand', 'model'], `${esc(d.brand)} ${esc(d.model)}`)}
+      ${infoItem(d, '设备序列号', 'serial', esc(d.serial) || '—')}
+      ${infoItem(d, '主机名', 'hostname', esc(d.hostname))}
+      ${infoItem(d, '操作系统', ['os_version', 'os_build'], `${esc(d.os_version)}（${esc(d.os_build)}）`)}
+      ${infoItem(d, 'CPU', 'cpu', esc(d.cpu) || '—')}
+      ${infoItem(d, '当前登录用户', 'logged_user', esc(d.logged_user) || '—')}
       <div class="info-item"><span class="label">使用人</span><span class="value">${esc(d.user_name) || '—'}</span></div>
       <div class="info-item"><span class="label">部门</span><span class="value">${esc(d.department) || '—'}</span></div>
     </div>
     ${extraHtml}
-    <div class="section-title">内存（总计 ${esc(d.memory_total_gb)} GB）</div>
+    <div class="section-title">内存（总计 ${esc(d.memory_total_gb)} GB）${chgDot(d, 'memory_total_gb')}${chgDot(d, 'memory')}</div>
     <table class="inner"><thead><tr><th>插槽</th><th>厂商</th><th>型号</th><th>容量</th><th>频率</th></tr></thead>
     <tbody>${memRows || '<tr><td colspan="5" style="color:#b6c6d9">无数据</td></tr>'}</tbody></table>
-    <div class="section-title">硬盘</div>
+    <div class="section-title">硬盘${chgDot(d, 'disk')}</div>
     <table class="inner"><thead><tr><th>型号</th><th>接口</th><th>容量</th><th>序列号 SN</th></tr></thead>
     <tbody>${diskRows || '<tr><td colspan="4" style="color:#b6c6d9">无数据</td></tr>'}</tbody></table>
-    <div class="section-title">网卡</div>
+    <div class="section-title">网卡${chgDot(d, 'network')}</div>
     <table class="inner"><thead><tr><th>网卡</th><th>IP 地址</th><th>MAC 地址</th></tr></thead>
     <tbody>${netRows || '<tr><td colspan="3" style="color:#b6c6d9">无数据</td></tr>'}</tbody></table>
     ${swHtml}`;

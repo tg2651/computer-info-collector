@@ -44,11 +44,19 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 `);
 
-// 迁移：旧库没有 extra_json 字段时自动添加（CREATE TABLE IF NOT EXISTS 不会改已有表）
+// 迁移：旧库缺列时自动添加（CREATE TABLE IF NOT EXISTS 不会改已有表）
 {
   const cols = db.prepare("PRAGMA table_info(records)").all();
   if (!cols.find((c) => c.name === 'extra_json')) {
     db.exec("ALTER TABLE records ADD COLUMN extra_json TEXT DEFAULT '[]'");
+  }
+  // 设备唯一标识（主板序列号优先，其次物理网卡 MAC），用于识别同一台机器
+  if (!cols.find((c) => c.name === 'device_id')) {
+    db.exec("ALTER TABLE records ADD COLUMN device_id TEXT DEFAULT ''");
+  }
+  // 最近一次上报相比上一次发生变化的字段：[{field,label,old,new}]
+  if (!cols.find((c) => c.name === 'changes_json')) {
+    db.exec("ALTER TABLE records ADD COLUMN changes_json TEXT DEFAULT '[]'");
   }
 }
 
@@ -80,11 +88,116 @@ function parseJson(str, fallback) {
   }
 }
 
-// 同一台机器（主机名+序列号）重复上报时复用同一条记录，避免重复
-function makeGuid(hostname, serial) {
-  const raw = `${s(hostname).toUpperCase()}_${s(serial)}`;
-  const clean = raw.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+// ---------- 设备唯一标识 ----------
+// 以主板/BIOS 序列号优先，其次物理网卡 MAC；主机名只作为兜底，避免改主机名后重复登记
+const BAD_SERIALS = new Set([
+  '', 'default string', 'to be filled by o.e.m.', 'none', 'unknown', 'not specified',
+  'system serial number', '0', 'n/a', 'null', 'invalid', 'base board serial number',
+]);
+
+function normSerial(v) {
+  const t = s(v).trim();
+  if (!t || BAD_SERIALS.has(t.toLowerCase())) return '';
+  return t.toUpperCase();
+}
+
+// 虚拟/蓝牙/VPN 等网卡的 MAC 不稳定，不能作为设备标识
+const VIRTUAL_NIC = /virtual|vmware|virtualbox|hyper-v|vethernet|tap|tun|loopback|vpn|bluetooth|wan miniport|wsl|docker|bridge|zerotier|tailscale|hamachi|npcap|radmin|parallels|qemu|wireguard/i;
+
+function isMac(v) {
+  return /^([0-9A-F]{2}[:-]){5}[0-9A-F]{2}$/i.test(s(v));
+}
+
+function pickPhysicalMac(network) {
+  if (!Array.isArray(network)) return '';
+  const macs = network
+    .filter((n) => n && !VIRTUAL_NIC.test(s(n.name)))
+    .map((n) => s(n.mac).replace(/-/g, ':').toUpperCase())
+    .filter(isMac);
+  return macs.sort()[0] || '';
+}
+
+function computeDeviceId(serial, network) {
+  const sn = normSerial(serial);
+  if (sn) return `SN:${sn}`.slice(0, 120);
+  const mac = pickPhysicalMac(network);
+  return mac ? `MAC:${mac}` : '';
+}
+
+// 上报记录的 guid：优先用设备标识，没有标识时退回旧逻辑（主机名+序列号）
+function makeGuid(deviceId, hostname, serial) {
+  const raw = deviceId || `${s(hostname).toUpperCase()}_${s(serial)}`;
+  const clean = s(raw, 160).replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
   return clean || crypto.randomUUID();
+}
+
+// ---------- 上报信息变化检测 ----------
+// 只比较采集到的设备信息；IP、软件列表等易变项不参与，避免天天报红
+const DIFF_TEXT_FIELDS = [
+  ['brand', '品牌'], ['model', '型号'], ['device_type', '设备类型'],
+  ['hostname', '主机名'], ['serial', '设备序列号'], ['os_version', '操作系统'],
+  ['os_build', '系统版本'], ['cpu', 'CPU'], ['logged_user', '当前登录用户'],
+  ['memory_total_gb', '内存大小'],
+];
+
+function sumOf(json, fn) {
+  return parseJson(json, []).map(fn).filter(Boolean).sort().join('; ');
+}
+
+const MEM_SUM = (json) => sumOf(json, (m) => `${s(m.slot)}|${s(m.capacity_gb)}GB|${s(m.partno)}`);
+const DISK_SUM = (json) => sumOf(json, (d) => `${s(d.model)}|${s(d.size_gb)}GB|${s(d.serial)}`);
+const NIC_SUM = (json) => sumOf(json, (n) => s(n.mac).replace(/-/g, ':').toUpperCase());
+
+function brief(v, max = 90) {
+  const t = s(v, 1000);
+  return t.length > max ? `${t.slice(0, max)}…` : t;
+}
+
+function diffRecord(oldRow, data) {
+  const out = [];
+  const push = (field, label, oldVal, newVal) => {
+    const a = s(oldVal, 1000);
+    const b = s(newVal, 1000);
+    if (a !== b) out.push({ field, label, old: brief(a), new: brief(b) });
+  };
+
+  for (const [field, label] of DIFF_TEXT_FIELDS) {
+    push(field, label, oldRow[field], data[field]);
+  }
+  // 复杂结构按稳定摘要比较，只记录"有变化"，不展开明细
+  const complex = [
+    ['memory', '内存条配置', MEM_SUM(oldRow.memory_json), MEM_SUM(data.memory_json)],
+    ['disk', '硬盘配置', DISK_SUM(oldRow.disk_json), DISK_SUM(data.disk_json)],
+    ['network', '网卡 MAC', NIC_SUM(oldRow.network_json), NIC_SUM(data.network_json)],
+  ];
+  for (const [field, label, a, b] of complex) {
+    if (a !== b) out.push({ field, label, old: brief(a), new: brief(b) });
+  }
+  return out.slice(0, 20);
+}
+
+// 按设备标识查找已有记录：先精确匹配，再用有效的序列号兜底
+function findExistingRecord(deviceId, serial) {
+  if (deviceId) {
+    const hit = db.prepare('SELECT * FROM records WHERE device_id = ? ORDER BY id LIMIT 1').get(deviceId);
+    if (hit) return hit;
+  }
+  const sn = normSerial(serial);
+  if (sn) {
+    const hit = db.prepare('SELECT * FROM records WHERE UPPER(TRIM(serial)) = ? ORDER BY id LIMIT 1').get(sn);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+// 回填旧记录的设备标识（旧库里只存了序列号和网卡信息）
+{
+  const rows = db.prepare("SELECT id, serial, network_json FROM records WHERE device_id IS NULL OR device_id = ''").all();
+  const upd = db.prepare('UPDATE records SET device_id = ? WHERE id = ?');
+  for (const r of rows) {
+    const id = computeDeviceId(r.serial, parseJson(r.network_json, []));
+    if (id) upd.run(id, r.id);
+  }
 }
 
 function rowOut(row, withJson = false) {
@@ -108,6 +221,8 @@ function rowOut(row, withJson = false) {
     user_name: row.user_name,
     department: row.department,
     extra: parseJson(row.extra_json, []),
+    device_id: row.device_id || '',
+    changes: parseJson(row.changes_json, []),
   };
   const network = parseJson(row.network_json, []);
   base.network = network;
@@ -304,7 +419,8 @@ app.post('/api/report', (req, res) => {
   const b = req.body || {};
   if (!s(b.hostname)) return res.status(400).json({ ok: false, error: 'hostname required' });
 
-  const guid = makeGuid(b.hostname, b.serial);
+  const rawNetwork = Array.isArray(b.network) ? b.network : [];
+  const deviceId = computeDeviceId(b.serial, rawNetwork);
   const now = fmtNow();
   const data = {
     brand: s(b.brand),
@@ -319,22 +435,39 @@ app.post('/api/report', (req, res) => {
     memory_total_gb: s(b.memory_total_gb),
     memory_json: JSON.stringify(Array.isArray(b.memory) ? b.memory : []),
     disk_json: JSON.stringify(Array.isArray(b.disks) ? b.disks : []),
-    network_json: JSON.stringify(Array.isArray(b.network) ? b.network : []),
+    network_json: JSON.stringify(rawNetwork),
     software_json: JSON.stringify(Array.isArray(b.software) ? b.software : []),
   };
 
-  const cols = Object.keys(data).join(', ');
-  const holders = Object.keys(data).map((k) => `@${k}`).join(', ');
-  const existing = db.prepare('SELECT id FROM records WHERE guid = ?').get(guid);
-  if (existing) {
-    // 硬件信息更新，已填写的使用人/部门保留
-    db.prepare(`UPDATE records SET reported_at = @reported_at, ${Object.keys(data).map((k) => `${k} = @${k}`).join(', ')} WHERE id = @id`)
-      .run({ ...data, reported_at: now, id: existing.id });
-  } else {
-    db.prepare(`INSERT INTO records (guid, status, reported_at, ${cols}) VALUES (@guid, 'pending', @reported_at, ${holders})`)
-      .run({ ...data, guid, reported_at: now });
+  // 识别同一台设备：设备标识（序列号/MAC）优先，退回旧的 主机名+序列号
+  let existing = findExistingRecord(deviceId, b.serial);
+  if (!existing) {
+    existing = db.prepare('SELECT * FROM records WHERE guid = ?')
+      .get(makeGuid('', b.hostname, b.serial));
   }
-  res.json({ ok: true, id: guid });
+
+  if (existing) {
+    // 硬件信息更新，已填写的使用人/部门保留；记录本次相比上次上报表述的变化
+    const changes = diffRecord(existing, data);
+    const setSql = Object.keys(data).map((k) => `${k} = @${k}`).join(', ');
+    db.prepare(`UPDATE records SET reported_at = @reported_at, device_id = @device_id,
+      changes_json = @changes_json, ${setSql} WHERE id = @id`)
+      .run({
+        ...data,
+        reported_at: now,
+        device_id: deviceId || existing.device_id || '',
+        changes_json: JSON.stringify(changes),
+        id: existing.id,
+      });
+    return res.json({ ok: true, id: existing.guid, changes: changes.length });
+  }
+
+  const guid = makeGuid(deviceId, b.hostname, b.serial);
+  db.prepare(`INSERT INTO records (guid, status, reported_at, device_id, changes_json,
+      ${Object.keys(data).join(', ')})
+    VALUES (@guid, 'pending', @reported_at, @device_id, '[]', ${Object.keys(data).map((k) => `@${k}`).join(', ')})`)
+    .run({ ...data, guid, reported_at: now, device_id: deviceId });
+  res.json({ ok: true, id: guid, changes: 0 });
 });
 
 // ---------- 前台：按 guid 查询信息 ----------
