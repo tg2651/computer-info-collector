@@ -93,6 +93,7 @@ function parseJson(str, fallback) {
 const BAD_SERIALS = new Set([
   '', 'default string', 'to be filled by o.e.m.', 'none', 'unknown', 'not specified',
   'system serial number', '0', 'n/a', 'null', 'invalid', 'base board serial number',
+  '123456789', '0123456789', '0000000000',
 ]);
 
 function normSerial(v) {
@@ -176,8 +177,9 @@ function diffRecord(oldRow, data) {
   return out.slice(0, 20);
 }
 
-// 按设备标识查找已有记录：先精确匹配，再用有效的序列号兜底
-function findExistingRecord(deviceId, serial) {
+// 按设备标识查找已有记录：精确匹配 → 有效序列号 → 物理网卡 MAC
+// （MAC 兜底用于老采集器只上报了 MAC、升级后又带上主板序列号的情况）
+function findExistingRecord(deviceId, serial, network) {
   if (deviceId) {
     const hit = db.prepare('SELECT * FROM records WHERE device_id = ? ORDER BY id LIMIT 1').get(deviceId);
     if (hit) return hit;
@@ -185,6 +187,11 @@ function findExistingRecord(deviceId, serial) {
   const sn = normSerial(serial);
   if (sn) {
     const hit = db.prepare('SELECT * FROM records WHERE UPPER(TRIM(serial)) = ? ORDER BY id LIMIT 1').get(sn);
+    if (hit) return hit;
+  }
+  const mac = pickPhysicalMac(network);
+  if (mac) {
+    const hit = db.prepare('SELECT * FROM records WHERE device_id = ? ORDER BY id LIMIT 1').get(`MAC:${mac}`);
     if (hit) return hit;
   }
   return null;
@@ -440,7 +447,7 @@ app.post('/api/report', (req, res) => {
   };
 
   // 识别同一台设备：设备标识（序列号/MAC）优先，退回旧的 主机名+序列号
-  let existing = findExistingRecord(deviceId, b.serial);
+  let existing = findExistingRecord(deviceId, b.serial, rawNetwork);
   if (!existing) {
     existing = db.prepare('SELECT * FROM records WHERE guid = ?')
       .get(makeGuid('', b.hostname, b.serial));

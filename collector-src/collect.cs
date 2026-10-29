@@ -63,12 +63,14 @@ internal class Collector
             ManagementObject cs = FirstWmi("SELECT Manufacturer, Model, PCSystemType, UserName, TotalPhysicalMemory FROM Win32_ComputerSystem");
             ManagementObject os = FirstWmi("SELECT Caption, Version, BuildNumber FROM Win32_OperatingSystem");
             ManagementObject bios = FirstWmi("SELECT SerialNumber FROM Win32_BIOS");
+            // 组装机 BIOS 序列号常为空，主板（BaseBoard）的序列号更可靠
+            ManagementObject board = FirstWmi("SELECT Manufacturer, Product, SerialNumber FROM Win32_BaseBoard");
             ManagementObject cpu = FirstWmi("SELECT Name FROM Win32_Processor");
 
             string hostname = Environment.MachineName;
             string brand = Str(cs, "Manufacturer");
             string model = Str(cs, "Model");
-            string serial = Str(bios, "SerialNumber");
+            string serial = PickSerial(Str(board, "SerialNumber"), Str(bios, "SerialNumber"));
             string loggedUser = Str(cs, "UserName");
             if (loggedUser.Length == 0) loggedUser = Environment.UserDomainName + "\\" + Environment.UserName;
 
@@ -303,6 +305,22 @@ internal class Collector
             return v.ToString().Trim();
         }
         catch { return ""; }
+    }
+
+    // 主板序列号优先，其次 BIOS 序列号；过滤常见的厂商占位值
+    private static string PickSerial(string boardSerial, string biosSerial)
+    {
+        string[] bad = { "", "default string", "to be filled by o.e.m.", "none", "unknown",
+            "not specified", "system serial number", "0", "n/a", "null", "invalid",
+            "base board serial number", "123456789", "0123456789", "0000000000" };
+        foreach (string raw in new string[] { boardSerial, biosSerial })
+        {
+            string t = (raw ?? "").Trim();
+            if (t.Length == 0) continue;
+            if (Array.IndexOf(bad, t.ToLowerInvariant()) >= 0) continue;
+            return t;
+        }
+        return "";
     }
 
     private static long ToLong(object v)
