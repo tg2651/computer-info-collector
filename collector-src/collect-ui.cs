@@ -723,11 +723,33 @@ internal class CollectorForm : Form
                 + "}");
         }
 
+        // ---- 显卡（集显 + 独立显卡） ----
+        List<string> gpus = new List<string>();
+        int gpuCount = 0;
+        ManagementObjectCollection gpuColl = new ManagementObjectSearcher(
+            "SELECT Name, AdapterRAM, DriverVersion FROM Win32_VideoController").Get();
+        foreach (ManagementObject g in gpuColl)
+        {
+            string gpuName = Str(g, "Name");
+            if (gpuName.Length == 0) continue;
+            if (gpuName.IndexOf("Microsoft Basic Display", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+            if (gpuName.IndexOf("Microsoft Remote Display", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+            long vram = ReadVramFromRegistry(gpuName);
+            if (vram <= 0) vram = ToLong(g["AdapterRAM"]);
+            gpuCount++;
+            gpus.Add("{"
+                + "\"name\":" + J(gpuName) + ","
+                + "\"vram_gb\":" + (vram > 0 ? Math.Round(vram / 1073741824.0, 1).ToString(System.Globalization.CultureInfo.InvariantCulture) : "null") + ","
+                + "\"driver\":" + J(Str(g, "DriverVersion")) + ","
+                + "\"type\":" + J(IsIntegratedGpu(gpuName) ? "integrated" : "discrete")
+                + "}");
+        }
+
         Log("[2/4] 采集已安装软件列表...");
         List<string[]> software = ReadSoftware();
 
         Log("[3/4] 发现: " + sticks.Count + " 条内存, " + diskCount + " 块硬盘, "
-            + netCount + " 个网卡, " + software.Count + " 项软件。");
+            + netCount + " 个网卡, " + gpuCount + " 个显卡, " + software.Count + " 项软件。");
 
         StringBuilder sb = new StringBuilder();
         sb.Append("{");
@@ -744,6 +766,7 @@ internal class CollectorForm : Form
         sb.Append("\"memory\":[").Append(string.Join(",", sticks.ToArray())).Append("],");
         sb.Append("\"disks\":[").Append(string.Join(",", disks.ToArray())).Append("],");
         sb.Append("\"network\":[").Append(string.Join(",", nets.ToArray())).Append("],");
+        sb.Append("\"gpus\":[").Append(string.Join(",", gpus.ToArray())).Append("],");
         StringBuilder swJson = new StringBuilder();
         for (int i = 0; i < software.Count; i++)
         {
@@ -788,6 +811,46 @@ internal class CollectorForm : Form
             return t;
         }
         return "";
+    }
+    // 集显判断：先排除独显关键词，再匹配集显关键词
+    private static bool IsIntegratedGpu(string name)
+    {
+        string n = (name ?? "").ToLowerInvariant();
+        string[] discrete = { "geforce", "quadro", "rtx", "gtx", "radeon rx", "radeon pro",
+            "firepro", "arc a", "arc b", "tesla", "nvidia" };
+        foreach (string k in discrete) if (n.Contains(k)) return false;
+        string[] integrated = { "uhd graphics", "hd graphics", "iris", "radeon graphics",
+            "radeon vega", "vega 8", "vega 11", "radeon 780m", "radeon 760m", "radeon 740m",
+            "radeon 680m", "radeon 660m", "apple m", "gma " };
+        foreach (string k in integrated) if (n.Contains(k)) return true;
+        return n.Contains("intel");
+    }
+    // 从注册表读取显存大小（超过 4GB 时 WMI 的 AdapterRAM 会溢出）
+    private static long ReadVramFromRegistry(string gpuName)
+    {
+        try
+        {
+            using (RegistryKey baseKey = Registry.LocalMachine.OpenSubKey(
+                @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+            {
+                if (baseKey == null) return 0;
+                foreach (string sub in baseKey.GetSubKeyNames())
+                {
+                    if (sub.Length != 4) continue;
+                    using (RegistryKey k = baseKey.OpenSubKey(sub))
+                    {
+                        if (k == null) continue;
+                        string desc = k.GetValue("DriverDesc") as string;
+                        if (desc == null) continue;
+                        if (!string.Equals(desc.Trim(), gpuName.Trim(), StringComparison.OrdinalIgnoreCase)) continue;
+                        object v = k.GetValue("HardwareInformation.qwMemorySize");
+                        if (v != null) return ToLong(v);
+                    }
+                }
+            }
+        }
+        catch { }
+        return 0;
     }
     private static long ToLong(object v) { if (v == null) return 0; try { return Convert.ToInt64(v); } catch { return 0; } }
     private static uint ToUInt(object v) { if (v == null) return 0; try { return Convert.ToUInt32(v); } catch { return 0; } }

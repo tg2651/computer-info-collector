@@ -137,6 +137,9 @@
   .chg-old { display: block; font-size: 11.5px; color: #c0393f; margin-top: 3px; word-break: break-all; font-weight: 400; }
   .chg-tip { background: #fff5f5; border: 1px solid #f3c2c4; color: #b33; border-radius: 8px; padding: 10px 14px; font-size: 13px; margin-bottom: 14px; }
   .chg-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #e5484d; margin-left: 6px; vertical-align: middle; }
+  /* 显示列设置 */
+  .col-list { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 18px; font-size: 13.5px; }
+  .col-list label { display: flex; align-items: center; gap: 6px; cursor: pointer; color: #47586b; }
 </style>
 </head>
 <body>
@@ -169,6 +172,7 @@
       <input type="date" id="export-to" class="date-input">
     </span>
     <button class="btn primary" id="btn-export">⬇ 导出 Excel</button>
+    <button class="btn" id="btn-columns">⚙ 显示列</button>
     <button class="btn" id="btn-extra-fields">⚙ 自定义字段</button>
     <button class="btn danger" id="btn-bulk-delete" disabled>🗑 删除选中</button>
   </div>
@@ -176,11 +180,8 @@
   <div class="table-wrap">
     <table>
       <thead>
-        <tr>
+        <tr id="thead-row">
           <th><input type="checkbox" id="chk-all" title="全选/取消全选"></th>
-          <th>状态</th><th>上报时间</th><th>主机名</th><th>品牌 / 型号</th><th>类型</th>
-          <th>操作系统</th><th>当前登录用户</th><th>使用人</th><th>部门</th><th>IP 地址</th>
-          <th>内存</th><th>硬盘数</th><th>软件数</th><th>操作</th>
         </tr>
       </thead>
       <tbody id="tbody"></tbody>
@@ -226,6 +227,27 @@
       <div class="modal-foot">
         <button class="btn" onclick="closePwd()" style="margin-right:8px">取消</button>
         <button class="btn-save" id="pwd-save">保存</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 显示列配置弹窗 -->
+<div class="mask" id="col-mask">
+  <div class="modal" style="width:520px">
+    <div class="modal-head">
+      <h3>显示列 / Excel 导出列</h3>
+      <button class="close" onclick="closeCols()">×</button>
+    </div>
+    <div class="modal-body">
+      <p style="font-size:13px;color:#8494a7;margin-bottom:14px">
+        勾选的列会显示在后台列表，导出 Excel 时也只导出这些列。
+      </p>
+      <div id="col-list" class="col-list"></div>
+      <div class="pwd-msg" id="col-msg"></div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeCols()" style="margin-right:8px">取消</button>
+        <button class="btn-save" id="col-save">保存</button>
       </div>
     </div>
   </div>
@@ -299,6 +321,64 @@ async function loadRecords() {
   render(json.data);
 }
 
+// ---------- 列表列配置（列表 + Excel 导出共用） ----------
+let ALL_COLUMNS = [];     // [{key,label}]
+let COL_KEYS = [];        // 当前选中列 key 顺序
+
+async function loadColumns() {
+  try {
+    const r = await api('/api/admin/columns');
+    const j = await r.json();
+    ALL_COLUMNS = Array.isArray(j.columns) ? j.columns : [];
+    COL_KEYS = Array.isArray(j.selected) ? j.selected : [];
+    renderHeader();
+  } catch (e) { /* 401 已跳转 */ }
+}
+
+function renderHeader() {
+  const labels = new Map(ALL_COLUMNS.map(c => [c.key, c.label]));
+  const ths = COL_KEYS.map(k => `<th>${esc(labels.get(k) || k)}</th>`).join('');
+  $('thead-row').innerHTML = `<th><input type="checkbox" id="chk-all" title="全选/取消全选"></th>${ths}<th>操作</th>`;
+  bindChkAll();
+}
+
+const WRAP_COLS = new Set(['brand_model', 'os_version', 'gpu_integrated', 'gpu_discrete', 'cpu',
+  'memory_detail', 'disk_detail', 'net_detail', 'submitted_at']);
+
+function cellHtml(key, r) {
+  switch (key) {
+    case 'status':
+      return r.status === 'submitted' ? '<span class="badge submitted">已提交</span>' : '<span class="badge pending">待提交</span>';
+    case 'reported_at': return esc(r.reported_at);
+    case 'submitted_at': return esc(r.submitted_at) || '<span style="color:#b6c6d9">—</span>';
+    case 'hostname': return `<b>${chgWrap(r, 'hostname', naHtml(r.hostname))}</b>${chgDot(r, 'hostname')}`;
+    case 'brand_model': return chgWrap(r, ['brand', 'model'], `${naHtml(r.brand)} ${naHtml(r.model)}`);
+    case 'device_type': {
+      const t = r.device_type;
+      const cls = t === '笔记本' ? 'laptop' : t === '台式机' ? 'desktop' : 'other';
+      return `<span class="badge ${cls}">${esc(t) || '未知'}</span>${chgDot(r, 'device_type')}`;
+    }
+    case 'os_version': return chgWrap(r, 'os_version', naHtml(r.os_version));
+    case 'os_build': return naHtml(r.os_build);
+    case 'logged_user': return chgWrap(r, 'logged_user', naHtml(r.logged_user));
+    case 'user_name': return r.user_name ? `<b>${esc(r.user_name)}</b>` : '<span style="color:#b6c6d9">—</span>';
+    case 'department': return r.department ? esc(r.department) : '<span style="color:#b6c6d9">—</span>';
+    case 'ip': return naHtml(r.ip);
+    case 'memory_total_gb': return chgWrap(r, 'memory_total_gb', `${naHtml(r.memory_total_gb)} GB`);
+    case 'cpu': return chgWrap(r, 'cpu', naHtml(r.cpu));
+    case 'gpu_integrated': return chgWrap(r, 'gpu', naHtml(r.gpu_integrated));
+    case 'gpu_discrete': return chgWrap(r, 'gpu', naHtml(r.gpu_discrete));
+    case 'serial': return chgWrap(r, 'serial', naHtml(r.serial));
+    case 'disk_count': return `${r.disk_count}${chgDot(r, 'disk')}`;
+    case 'software_count': return String(r.software_count ?? '');
+    case 'memory_detail': return naHtml(r.memory_detail);
+    case 'disk_detail': return naHtml(r.disk_detail);
+    case 'net_detail': return naHtml(r.net_detail);
+    case 'extra_all': return naHtml(r.extra_detail);
+    default: return naHtml(r[key]);
+  }
+}
+
 function render(list) {
   const total = list.length;
   const submitted = list.filter(x => x.status === 'submitted').length;
@@ -308,22 +388,13 @@ function render(list) {
 
   $('empty').style.display = list.length ? 'none' : 'block';
   $('tbody').innerHTML = list.map(r => {
-    const typeCls = r.device_type === '笔记本' ? 'laptop' : r.device_type === '台式机' ? 'desktop' : 'other';
+    const cells = COL_KEYS.map(k => {
+      const cls = WRAP_COLS.has(k) ? ' class="wrap"' : '';
+      return `<td${cls}>${cellHtml(k, r)}</td>`;
+    }).join('');
     return `<tr>
       <td><input type="checkbox" class="row-chk" data-id="${r.id}"></td>
-      <td>${r.status === 'submitted' ? '<span class="badge submitted">已提交</span>' : '<span class="badge pending">待提交</span>'}</td>
-      <td>${esc(r.reported_at)}</td>
-      <td><b>${chgWrap(r, 'hostname', naHtml(r.hostname))}</b>${chgDot(r, 'hostname')}</td>
-      <td class="wrap">${chgWrap(r, ['brand', 'model'], `${naHtml(r.brand)} ${naHtml(r.model)}`)}</td>
-      <td><span class="badge ${typeCls}">${esc(r.device_type) || '未知'}</span>${chgDot(r, 'device_type')}</td>
-      <td class="wrap">${chgWrap(r, 'os_version', naHtml(r.os_version))}</td>
-      <td>${chgWrap(r, 'logged_user', naHtml(r.logged_user))}</td>
-      <td>${r.user_name ? `<b>${esc(r.user_name)}</b>` : '<span style="color:#b6c6d9">—</span>'}</td>
-      <td>${r.department ? esc(r.department) : '<span style="color:#b6c6d9">—</span>'}</td>
-      <td>${naHtml(r.ip)}</td>
-      <td>${chgWrap(r, 'memory_total_gb', `${naHtml(r.memory_total_gb)} GB`)}</td>
-      <td>${r.disk_count}${chgDot(r, 'disk')}</td>
-      <td>${r.software_count}</td>
+      ${cells}
       <td class="nowrap">
         <button class="link-btn" onclick="openDetail(${r.id})">详情</button>
       </td>
@@ -353,16 +424,20 @@ function syncSelectionUI() {
   btn.textContent = checkedCount > 0 ? `🗑 删除选中 (${checkedCount})` : '🗑 删除选中';
 }
 
-// 全选 / 取消全选
-$('chk-all').addEventListener('change', (e) => {
-  const checked = e.target.checked;
-  document.querySelectorAll('.row-chk').forEach(b => {
-    b.checked = checked;
-    const id = Number(b.dataset.id);
-    if (checked) selectedIds.add(id); else selectedIds.delete(id);
+// 全选 / 取消全选（表头重渲染后需重新绑定）
+function bindChkAll() {
+  const all = $('chk-all');
+  if (!all) return;
+  all.addEventListener('change', (e) => {
+    const checked = e.target.checked;
+    document.querySelectorAll('.row-chk').forEach(b => {
+      b.checked = checked;
+      const id = Number(b.dataset.id);
+      if (checked) selectedIds.add(id); else selectedIds.delete(id);
+    });
+    syncSelectionUI();
   });
-  syncSelectionUI();
-});
+}
 
 // 单选变化（事件委托，列表重渲染后仍有效）
 $('tbody').addEventListener('change', (e) => {
@@ -468,6 +543,48 @@ $('pwd-save').addEventListener('click', async () => {
     } else {
       m.className = 'pwd-msg error';
       m.textContent = j.error || '修改失败';
+    }
+  } catch (e) { /* 401 已跳转 */ }
+  finally { btn.disabled = false; btn.textContent = '保存'; }
+});
+
+// ---------- 显示列配置 ----------
+function openCols() {
+  $('col-msg').className = 'pwd-msg';
+  $('col-list').innerHTML = ALL_COLUMNS.map(c => `
+    <label><input type="checkbox" class="col-chk" value="${c.key}" ${COL_KEYS.includes(c.key) ? 'checked' : ''}> ${esc(c.label)}</label>
+  `).join('');
+  $('col-mask').classList.add('show');
+}
+function closeCols() { $('col-mask').classList.remove('show'); }
+$('btn-columns').addEventListener('click', openCols);
+$('col-mask').addEventListener('click', e => { if (e.target === $('col-mask')) closeCols(); });
+
+$('col-save').addEventListener('click', async () => {
+  // 按注册表顺序保存，保证列顺序稳定
+  const picked = new Set([...$('col-list').querySelectorAll('.col-chk:checked')].map(c => c.value));
+  const keys = ALL_COLUMNS.map(c => c.key).filter(k => picked.has(k));
+  const m = $('col-msg');
+  if (!keys.length) { m.className = 'pwd-msg error'; m.textContent = '至少保留一列'; return; }
+  const btn = $('col-save');
+  btn.disabled = true; btn.textContent = '保存中...';
+  try {
+    const r = await api('/api/admin/columns', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keys }),
+    });
+    const j = await r.json();
+    if (j.ok) {
+      COL_KEYS = j.selected || keys;
+      renderHeader();
+      m.className = 'pwd-msg success';
+      m.textContent = '保存成功';
+      loadRecords();
+      setTimeout(closeCols, 700);
+    } else {
+      m.className = 'pwd-msg error';
+      m.textContent = j.error || '保存失败';
     }
   } catch (e) { /* 401 已跳转 */ }
   finally { btn.disabled = false; btn.textContent = '保存'; }
@@ -594,6 +711,12 @@ async function openDetail(id) {
   const netRows = (d.network || []).map(n => `<tr>
     <td>${esc(n.name)}</td><td>${esc(n.ip)}</td><td>${esc(n.mac)}</td></tr>`).join('');
 
+  const gpuRows = (d.gpus || []).map(g => `<tr>
+    <td>${esc(g.name)}</td>
+    <td>${g.type === 'integrated' ? '集成显卡' : '独立显卡'}</td>
+    <td>${g.vram_gb ? esc(g.vram_gb) + ' GB' : '—'}</td>
+    <td>${esc(g.driver) || '—'}</td></tr>`).join('');
+
   let swHtml = '';
   if ((d.software || []).length) {
     swHtml = `<div class="section-title">已安装软件（${d.software.length} 个）</div>
@@ -637,6 +760,9 @@ async function openDetail(id) {
     <div class="section-title">硬盘${chgDot(d, 'disk')}</div>
     <table class="inner"><thead><tr><th>型号</th><th>接口</th><th>容量</th><th>序列号 SN</th></tr></thead>
     <tbody>${diskRows || '<tr><td colspan="4" style="color:#b6c6d9">无数据</td></tr>'}</tbody></table>
+    <div class="section-title">显卡${chgDot(d, 'gpu')}</div>
+    <table class="inner"><thead><tr><th>显卡型号</th><th>类型</th><th>显存</th><th>驱动版本</th></tr></thead>
+    <tbody>${gpuRows || '<tr><td colspan="4" style="color:#b6c6d9">无数据（需使用新版采集器上报）</td></tr>'}</tbody></table>
     <div class="section-title">网卡${chgDot(d, 'network')}</div>
     <table class="inner"><thead><tr><th>网卡</th><th>IP 地址</th><th>MAC 地址</th></tr></thead>
     <tbody>${netRows || '<tr><td colspan="3" style="color:#b6c6d9">无数据</td></tr>'}</tbody></table>
@@ -655,6 +781,7 @@ $('mask').addEventListener('click', e => { if (e.target === $('mask')) closeModa
     if (r.status === 401) { location.href = '/admin/login'; return; }
     if (!r.ok) return;
   } catch (e) { return; }
+  await loadColumns();
   loadRecords();
 })();
 </script>

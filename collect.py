@@ -110,6 +110,64 @@ def detect_os():
     return 'other'
 
 
+# ====================== 显卡 ======================
+_GPU_DISCRETE = ('geforce', 'quadro', 'rtx', 'gtx', 'radeon rx', 'radeon pro', 'firepro',
+                 'arc a', 'arc b', 'tesla', 'nvidia')
+_GPU_INTEGRATED = ('uhd graphics', 'hd graphics', 'iris', 'radeon graphics', 'radeon vega',
+                   'vega 8', 'vega 11', 'radeon 780m', 'radeon 760m', 'radeon 740m',
+                   'radeon 680m', 'radeon 660m', 'apple m', 'gma ')
+
+
+def classify_gpu(name):
+    """按名称粗分集成显卡 / 独立显卡。"""
+    n = (name or '').lower()
+    for k in _GPU_DISCRETE:
+        if k in n:
+            return 'discrete'
+    for k in _GPU_INTEGRATED:
+        if k in n:
+            return 'integrated'
+    return 'integrated' if 'intel' in n else 'discrete'
+
+
+def _parse_gpus_macos():
+    gpus = []
+    out = run('system_profiler SPDisplaysDataType', timeout=25)
+    if not out:
+        return gpus
+    cur = None
+    for line in out.splitlines():
+        t = line.strip()
+        if t.startswith('Chipset Model:'):
+            name = t.split(':', 1)[1].strip()
+            cur = {'name': name, 'vram_gb': None, 'driver': '', 'type': classify_gpu(name)}
+            gpus.append(cur)
+        elif cur is not None and t.startswith('VRAM'):
+            m = re.search(r'([\d.]+)\s*(GB|MB)', t)
+            if m:
+                val = float(m.group(1))
+                cur['vram_gb'] = round(val / 1024, 1) if m.group(2) == 'MB' else val
+        elif cur is not None and t.startswith('Metal Support:'):
+            cur['driver'] = t.split(':', 1)[1].strip()
+    return gpus
+
+
+def _parse_gpus_linux():
+    gpus = []
+    out = run('lspci 2>/dev/null', timeout=10)
+    for line in out.splitlines():
+        low = line.lower()
+        if not any(k in low for k in ('vga compatible controller', '3d controller', 'display controller')):
+            continue
+        m = re.match(r'^[0-9a-fA-F]{2,4}:[0-9a-fA-F]{2}\.[0-9]\s+\S+.*?:\s+(.*)$', line)
+        name = (m.group(1) if m else line).strip()
+        name = re.sub(r'\s*\(rev [0-9a-f]+\)\s*$', '', name)
+        if not name:
+            continue
+        gpus.append({'name': name, 'vram_gb': None, 'driver': '', 'type': classify_gpu(name)})
+    return gpus
+
+
 # ====================== macOS 采集 ======================
 def collect_macos():
     # --- 基本信息：用 system_profiler SPHardwareDataType 一次性拿 ---
@@ -294,6 +352,7 @@ def collect_macos():
         'memory': memory,
         'disks': disks,
         'network': network,
+        'gpus': _parse_gpus_macos(),
         'software': software,
     }
 
@@ -530,6 +589,7 @@ def collect_linux():
         'memory': memory,
         'disks': disks,
         'network': network,
+        'gpus': _parse_gpus_linux(),
         'software': software,
     }
 

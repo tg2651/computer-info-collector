@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS records (
   disk_json TEXT DEFAULT '[]',
   network_json TEXT DEFAULT '[]',
   software_json TEXT DEFAULT '[]',
+  gpu_json TEXT DEFAULT '[]',
   user_name TEXT DEFAULT '',
   department TEXT DEFAULT '',
   extra_json TEXT DEFAULT '[]'
@@ -57,6 +58,10 @@ CREATE TABLE IF NOT EXISTS settings (
   // 最近一次上报相比上一次发生变化的字段：[{field,label,old,new}]
   if (!cols.find((c) => c.name === 'changes_json')) {
     db.exec("ALTER TABLE records ADD COLUMN changes_json TEXT DEFAULT '[]'");
+  }
+  // 显卡：集显 + 独立显卡 [{name, vram_gb, driver, type}]
+  if (!cols.find((c) => c.name === 'gpu_json')) {
+    db.exec("ALTER TABLE records ADD COLUMN gpu_json TEXT DEFAULT '[]'");
   }
 }
 
@@ -148,6 +153,7 @@ function sumOf(json, fn) {
 const MEM_SUM = (json) => sumOf(json, (m) => `${s(m.slot)}|${s(m.capacity_gb)}GB|${s(m.partno)}`);
 const DISK_SUM = (json) => sumOf(json, (d) => `${s(d.model)}|${s(d.size_gb)}GB|${s(d.serial)}`);
 const NIC_SUM = (json) => sumOf(json, (n) => s(n.mac).replace(/-/g, ':').toUpperCase());
+const GPU_SUM = (json) => sumOf(json, (g) => `${s(g.name)}|${s(g.type)}`);
 
 function brief(v, max = 90) {
   const t = s(v, 1000);
@@ -170,6 +176,7 @@ function diffRecord(oldRow, data) {
     ['memory', '内存条配置', MEM_SUM(oldRow.memory_json), MEM_SUM(data.memory_json)],
     ['disk', '硬盘配置', DISK_SUM(oldRow.disk_json), DISK_SUM(data.disk_json)],
     ['network', '网卡 MAC', NIC_SUM(oldRow.network_json), NIC_SUM(data.network_json)],
+    ['gpu', '显卡', GPU_SUM(oldRow.gpu_json), GPU_SUM(data.gpu_json)],
   ];
   for (const [field, label, a, b] of complex) {
     if (a !== b) out.push({ field, label, old: brief(a), new: brief(b) });
@@ -234,6 +241,19 @@ function rowOut(row, withJson = false) {
   const network = parseJson(row.network_json, []);
   base.network = network;
   base.ip = [...new Set(network.map((n) => n.ip).filter(Boolean))].join(', ');
+  const gpus = parseJson(row.gpu_json, []);
+  base.gpus = gpus;
+  // 集显/独显分开汇总，供列表和 Excel 展示
+  base.gpu_integrated = gpus.filter((g) => g.type === 'integrated').map((g) => g.name).join(' / ');
+  base.gpu_discrete = gpus.filter((g) => g.type !== 'integrated').map((g) => g.name).join(' / ');
+  // 列表若选择明细列，直接用这些摘要文本
+  base.memory_detail = parseJson(row.memory_json, [])
+    .map((m) => `${m.slot || ''} ${m.capacity_gb || '?'}GB ${m.speed || '?'}MHz`.trim()).join('\n');
+  base.disk_detail = parseJson(row.disk_json, [])
+    .map((d) => `${d.model || ''} ${d.size_gb || '?'}GB`.trim()).join('\n');
+  base.net_detail = network.map((n) => `${n.name || ''} IP:${n.ip || ''} MAC:${n.mac || ''}`).join('\n');
+  base.extra_detail = parseJson(row.extra_json, [])
+    .map((x) => `${x.label || ''}: ${x.value || ''}`).join('\n');
   if (withJson) {
     base.memory = parseJson(row.memory_json, []);
     base.disks = parseJson(row.disk_json, []);
@@ -273,6 +293,50 @@ function setExtraFields(fields) {
 // 生成稳定的列 key（extra_N），返回 { label -> key } 映射
 function buildExtraFieldMap() {
   return getExtraFields().map((f, i) => ({ ...f, colKey: `extra_${i}` }));
+}
+
+// ---------- 后台可配置的显示 / 导出列 ----------
+const COLUMN_DEFS = [
+  { key: 'status', label: '状态', width: 10 },
+  { key: 'reported_at', label: '上报时间', width: 20 },
+  { key: 'submitted_at', label: '提交时间', width: 20 },
+  { key: 'hostname', label: '主机名', width: 18 },
+  { key: 'brand_model', label: '品牌 / 型号', width: 30 },
+  { key: 'device_type', label: '类型', width: 10 },
+  { key: 'os_version', label: '操作系统', width: 24 },
+  { key: 'logged_user', label: '当前登录用户', width: 18 },
+  { key: 'user_name', label: '使用人', width: 12 },
+  { key: 'department', label: '部门', width: 16 },
+  { key: 'ip', label: 'IP 地址', width: 18 },
+  { key: 'memory_total_gb', label: '内存', width: 10 },
+  { key: 'cpu', label: 'CPU', width: 36 },
+  { key: 'gpu_integrated', label: '集显', width: 30 },
+  { key: 'gpu_discrete', label: '独立显卡', width: 30 },
+  { key: 'serial', label: '设备序列号', width: 20 },
+  { key: 'os_build', label: '系统版本号', width: 18 },
+  { key: 'disk_count', label: '硬盘数', width: 8 },
+  { key: 'software_count', label: '软件数', width: 8 },
+  { key: 'memory_detail', label: '内存明细', width: 40 },
+  { key: 'disk_detail', label: '硬盘明细', width: 46 },
+  { key: 'net_detail', label: '网卡/IP/MAC', width: 40 },
+  { key: 'extra_all', label: '自定义字段（每字段一列）', width: 22 },
+];
+const COLUMN_KEYS = new Set(COLUMN_DEFS.map((c) => c.key));
+const DEFAULT_COLUMNS = [
+  'status', 'reported_at', 'hostname', 'brand_model', 'device_type', 'os_version',
+  'logged_user', 'user_name', 'department', 'ip', 'memory_total_gb',
+  'disk_count', 'software_count', 'cpu', 'gpu_integrated', 'gpu_discrete',
+];
+
+// 列表与 Excel 导出共用同一份列选择
+function getListColumns() {
+  const v = getSetting('list_columns');
+  if (!v) return DEFAULT_COLUMNS.slice();
+  try {
+    const arr = JSON.parse(v);
+    const keys = Array.isArray(arr) ? arr.filter((k) => COLUMN_KEYS.has(k)) : [];
+    return keys.length ? keys : DEFAULT_COLUMNS.slice();
+  } catch { return DEFAULT_COLUMNS.slice(); }
 }
 
 function hashPassword(password) {
@@ -414,6 +478,22 @@ app.post('/api/admin/extra-fields', requireAdmin, (req, res) => {
   res.json({ ok: true, fields });
 });
 
+// ---------- 后台：列表 / 导出列配置 ----------
+app.get('/api/admin/columns', requireAdmin, (req, res) => {
+  res.json({ ok: true, columns: COLUMN_DEFS.map(({ key, label }) => ({ key, label })), selected: getListColumns() });
+});
+
+app.post('/api/admin/columns', requireAdmin, (req, res) => {
+  const input = req.body && Array.isArray(req.body.keys) ? req.body.keys : [];
+  const keys = [];
+  for (const k of input) {
+    if (COLUMN_KEYS.has(k) && !keys.includes(k)) keys.push(k);
+  }
+  if (!keys.length) return res.status(400).json({ ok: false, error: '至少保留一列' });
+  setSetting('list_columns', JSON.stringify(keys));
+  res.json({ ok: true, selected: keys });
+});
+
 // ---------- 信息上报（collect.ps1 / collect.exe 调用） ----------
 function normDeviceType(v) {
   const t = s(v).toLowerCase();
@@ -444,6 +524,7 @@ app.post('/api/report', (req, res) => {
     disk_json: JSON.stringify(Array.isArray(b.disks) ? b.disks : []),
     network_json: JSON.stringify(rawNetwork),
     software_json: JSON.stringify(Array.isArray(b.software) ? b.software : []),
+    gpu_json: JSON.stringify(Array.isArray(b.gpus) ? b.gpus : []),
   };
 
   // 识别同一台设备：设备标识（序列号/MAC）优先，退回旧的 主机名+序列号
@@ -614,29 +695,19 @@ app.get('/admin/export', requireAdmin, async (req, res) => {
     }
   }
 
-  ws.columns = [
-    { header: '上报时间', key: 'reported_at', width: 20 },
-    { header: '提交时间', key: 'submitted_at', width: 20 },
-    { header: '状态', key: 'status', width: 10 },
-    { header: '主机名', key: 'hostname', width: 16 },
-    { header: '设备类型', key: 'device_type', width: 10 },
-    { header: '品牌', key: 'brand', width: 14 },
-    { header: '型号', key: 'model', width: 22 },
-    { header: '设备序列号', key: 'serial', width: 20 },
-    { header: 'CPU', key: 'cpu', width: 36 },
-    { header: '操作系统', key: 'os_version', width: 24 },
-    { header: '系统版本号', key: 'os_build', width: 16 },
-    { header: '当前登录用户', key: 'logged_user', width: 18 },
-    { header: '使用人', key: 'user_name', width: 12 },
-    { header: '部门', key: 'department', width: 16 },
-    // 自定义字段：每个字段名独占一列，列 key 用纯 ASCII（extra_N）避免 ExcelJS 中文 key 序列化问题
-    ...extraKeys.map((k, i) => ({ header: k, key: `extra_${i}`, width: 22 })),
-    { header: '内存总量(GB)', key: 'memory_total_gb', width: 13 },
-    { header: '内存明细', key: 'memory_detail', width: 40 },
-    { header: '硬盘明细', key: 'disk_detail', width: 46 },
-    { header: '网卡/IP/MAC', key: 'net_detail', width: 40 },
-    { header: '软件数量', key: 'software_count', width: 10 },
-  ];
+  // 按后台选中的列生成表头；extra_all 展开为每个自定义字段各一列
+  const selectedCols = getListColumns();
+  const exportCols = [];
+  for (const key of selectedCols) {
+    if (key === 'extra_all') {
+      extraKeys.forEach((k, i) => exportCols.push({ key: `extra_${i}`, header: k, width: 22, field: 'extra' }));
+    } else {
+      const def = COLUMN_DEFS.find((c) => c.key === key);
+      if (def) exportCols.push({ key: def.key, header: def.label, width: def.width, field: def.key });
+    }
+  }
+
+  ws.columns = exportCols.map((c) => ({ header: c.header, key: c.key, width: c.width }));
   ws.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
   ws.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4472C4' } };
   ws.getRow(1).alignment = { vertical: 'middle', horizontal: 'center' };
@@ -662,6 +733,7 @@ app.get('/admin/export', requireAdmin, async (req, res) => {
     const network = parseJson(r.network_json, []);
     const software = parseJson(r.software_json, []);
     const extras = parseJson(r.extra_json, []);
+    const gpus = parseJson(r.gpu_json, []);
 
     // 自定义字段：按字段名映射到对应列（列 key 用 extra_N 索引，避免中文 key）
     const extraCols = {};
@@ -671,28 +743,32 @@ app.get('/admin/export', requireAdmin, async (req, res) => {
       if (idx >= 0) extraCols[`extra_${idx}`] = x.value || '';
     }
 
-    ws.addRow({
-      reported_at: r.reported_at,
-      submitted_at: r.submitted_at,
-      status: r.status === 'submitted' ? '已提交' : '待提交',
-      hostname: r.hostname,
-      device_type: r.device_type,
-      brand: r.brand,
-      model: r.model,
-      serial: r.serial,
-      cpu: r.cpu,
-      os_version: r.os_version,
-      os_build: r.os_build,
-      logged_user: r.logged_user,
-      user_name: r.user_name,
-      department: r.department,
-      ...extraCols,
-      memory_total_gb: r.memory_total_gb,
-      memory_detail: memory.map((m) => `${m.slot || ''} ${m.capacity_gb || '?'}GB ${m.speed || '?'}MHz ${m.manufacturer || ''} ${m.partno || ''}`.trim()).join('\n'),
-      disk_detail: disks.map((d) => `${d.model || ''} ${d.size_gb || '?'}GB SN:${d.serial || ''}`).join('\n'),
-      net_detail: network.map((n) => `${n.name || ''} IP:${n.ip || ''} MAC:${n.mac || ''}`).join('\n'),
-      software_count: software.length,
-    }).eachCell((cell) => {
+    // 只写入被选中的列
+    const rowVals = {};
+    for (const c of exportCols) {
+      switch (c.field) {
+        case 'status': rowVals[c.key] = r.status === 'submitted' ? '已提交' : '待提交'; break;
+        case 'brand_model': rowVals[c.key] = `${r.brand || ''} ${r.model || ''}`.trim(); break;
+        case 'ip': rowVals[c.key] = rowOut(r).ip; break;
+        case 'gpu_integrated': rowVals[c.key] = gpus.filter((g) => g.type === 'integrated').map((g) => g.name).join(' / '); break;
+        case 'gpu_discrete': rowVals[c.key] = gpus.filter((g) => g.type !== 'integrated').map((g) => g.name).join(' / '); break;
+        case 'disk_count': rowVals[c.key] = disks.length; break;
+        case 'software_count': rowVals[c.key] = software.length; break;
+        case 'memory_detail':
+          rowVals[c.key] = memory.map((m) => `${m.slot || ''} ${m.capacity_gb || '?'}GB ${m.speed || '?'}MHz ${m.manufacturer || ''} ${m.partno || ''}`.trim()).join('\n');
+          break;
+        case 'disk_detail':
+          rowVals[c.key] = disks.map((d) => `${d.model || ''} ${d.size_gb || '?'}GB SN:${d.serial || ''}`).join('\n');
+          break;
+        case 'net_detail':
+          rowVals[c.key] = network.map((n) => `${n.name || ''} IP:${n.ip || ''} MAC:${n.mac || ''}`).join('\n');
+          break;
+        case 'extra': rowVals[c.key] = extraCols[c.key] || ''; break;
+        default: rowVals[c.key] = r[c.field] ?? '';
+      }
+    }
+
+    ws.addRow(rowVals).eachCell((cell) => {
       // 清洗 XML 非法控制字符，防止 .xlsx 损坏
       if (typeof cell.value === 'string') cell.value = cleanXml(cell.value);
       cell.alignment = { vertical: 'top', wrapText: true };
