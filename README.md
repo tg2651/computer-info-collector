@@ -7,18 +7,23 @@
 ## 功能特性
 
 **前端采集（员工侧）**
-- 采集：品牌型号、设备类型（笔记本/台式机自动识别）、主机名、序列号、OS 版本/Build、CPU、登录用户、内存规格（插槽/容量/频率/型号）、硬盘（型号/接口/容量/SN）、网卡（MAC/IP）、已安装软件清单
-- 上报后自动打开浏览器跳转到登记页，员工只需填两个字段：使用人、部门
-- 同一台机器（主机名+序列号）重复上报时复用记录，避免数据重复
-- 两种采集器任选其一：
+- 采集项：品牌型号、设备类型（笔记本/台式机自动识别）、主机名、设备序列号、OS 版本/Build、CPU、当前登录用户、内存规格（插槽/容量/频率/型号）、硬盘（型号/接口/容量/SN）、网卡（MAC/IP）、显卡（集显/独显，型号/显存/驱动版本）、已安装软件清单
+- 上报后自动打开浏览器跳转到登记页，员工只需填「使用人 / 部门」，以及管理员在后台预置的自定义字段
+- 同一台机器重复上报时复用记录，不会重复建档。识别顺序：**主板序列号 → 物理网卡 MAC → 兼容旧的主机名+序列号**，所以改主机名也会认成同一台
+- 四种采集器按场景任选：
   - `collect.ps1` — PowerShell 5.1+ 脚本，无需编译
-  - `collect.exe` — .NET Framework 4.0 编译产物，适用于 PowerShell 被策略禁用的环境（Win7+ 自带 .NET 4）
+  - `collect.exe` — .NET Framework 4.0 编译产物，适用 PowerShell 被策略禁用的环境（Win7+ 自带 .NET 4）
+  - `collect-ui.exe` — 同上，但带图形界面（地址输入 + 测试连接），给员工自助用
+  - `collect.py` — macOS / 统信 UOS / Linux，纯 Python 3.6+ 标准库
 
 **后台管理（IT 侧）**
 - 登录鉴权（scrypt 密码哈希 + HMAC 签名 Cookie，12 小时有效期）
-- 查看所有上报记录列表，按关键字搜索
-- 查看单条记录明细（内存/硬盘/网络/软件展开）
-- 一键导出全部记录为 Excel（.xlsx）
+- 记录列表 + 关键字搜索；详情弹窗按内存/硬盘/网络/显卡/软件分区展开
+- **「⚙ 显示列」**：23 个可选列（状态、上报时间、主机名、品牌/型号、类型、OS、登录用户、使用人、部门、IP、内存、CPU、集显、独立显卡、序列号……），列表与 Excel 导出共用同一份选择
+- **「⚙ 自定义字段」**：管理员定义字段名/类型（文本/数字/日期/电话/邮箱）/必填，员工只负责填值；Excel 里每个字段独占一列
+- **变更红框**：与上一次上报对比，变了的字段在列表里标红框、详情里显示「上次：旧值」，顶部提示「本次相比上次有 N 项变化」
+- 导出 Excel：可按上报时间段（from/to）过滤，含「资产信息」「软件清单」两个工作表
+- 单条删除 + 勾选批量删除
 - 在线修改管理员密码
 - 前端采集/登记页面无需登录，对员工透明
 
@@ -26,13 +31,14 @@
 
 ```
 ┌─────────────── 员工电脑 ───────────────┐         ┌──────── 服务器 ────────┐
-│  collect.ps1  或  collect.exe           │         │  nginx :80              │
-│   ├─ WMI 读取硬件                        │  POST   │   └─ 反代到 Node :3000  │
-│   ├─ 注册表枚举已安装软件                 │ ──────> │       server.js         │
-│   ├─ HTTP POST /api/report              │         │       ├─ Express         │
-│   └─ 启动浏览器打开登记页                 │         │       ├─ better-sqlite3  │
-└─────────────────────────────────────────┘         │       ├─ ExcelJS        │
-                                                    │       └─ data.db (SQLite) │
+│  collect.ps1 / collect.exe              │         │  nginx / Lucky :443     │
+│  collect-ui.exe / collect.py            │         │   └─ 反代到 Node :3000  │
+│   ├─ WMI 读取硬件（含显卡）              │  POST   │       server.js         │
+│   ├─ 注册表枚举已安装软件                 │ ──────> │       ├─ Express         │
+│   ├─ HTTP POST /api/report              │         │       ├─ better-sqlite3  │
+│   └─ 启动浏览器打开登记页                 │         │       ├─ ExcelJS        │
+└─────────────────────────────────────────┘         │       └─ data.db (SQLite) │
+                                                    │                          │
 ┌─────────────── 管理员浏览器 ─────────────┐         │                          │
 │  /admin      后台记录列表                 │ <─────> │  /api/records (需登录)    │
 │  /admin/login 登录页                     │         │  /admin/export (导出 xlsx)│
@@ -299,10 +305,26 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
 | 路径 | 说明 |
 |---|---|
 | `/admin/login` | 管理员登录 |
-| `/admin` | 记录列表（搜索、查看详情、导出 Excel） |
-| `/admin/export` | 导出全部记录为 `.xlsx` |
+| `/admin` | 记录列表（搜索、显示列、自定义字段、批量删除、查看详情） |
+| `/admin/export` | 导出 `.xlsx`，支持 `?from=YYYY-MM-DD&to=YYYY-MM-DD` |
+| `/api/admin/columns` | 显示列设置（GET 读 / POST 存，列表与导出共用） |
+| `/api/admin/extra-fields` | 自定义字段定义（GET 读 / POST 存） |
 | `/api/admin/change-password` | 修改密码（页面右上角入口） |
 | `/?id=<guid>` | 员工登记页（员工上报后自动打开） |
+
+### 显示列怎么用
+
+后台工具栏「⚙ 显示列」勾选要看的字段，保存即可。**列表和 Excel 导出用的是同一份选择**——勾了 6 列，导出的 xlsx 就只有这 6 列，不会把序列号、内存明细这些一起带出去。默认显示原来的列 + CPU + 集显 + 独立显卡。
+
+### 自定义字段怎么用
+
+后台工具栏「⚙ 自定义字段」→ 新增（如「固定资产编号」，类型文本，必填）→ 保存。员工登记页会自动多出这一栏，填完跟着记录走；Excel 里它是一列独立字段，不会挤在同一个单元格。字段定义存在数据库 `settings` 表，不随镜像更新丢失。
+
+## 资产识别与变更标注
+
+**怎么认出「同一台机器」**：优先用主板序列号（`Win32_BaseBoard.SerialNumber`，组装机取不到时回退 `Win32_BIOS`），拿不到再用物理网卡 MAC（自动排除 VMware / VirtualBox / Hyper-V / TAP / VPN / 蓝牙 / WSL / Docker / Tailscale 等虚拟网卡），最后兼容最早版本的「主机名 + 序列号」guid。命中旧记录就更新，同时把 `device_id` 回填进老数据。
+
+**变更标注的规则**：每次上报和上一次比，比较品牌/型号、设备类型、主机名、序列号、OS、CPU、登录用户、内存、硬盘、MAC 集合。**故意不比 IP**（DHCP 下天天变，比了全是误报），也不比软件清单（装个软件就报红没意义）。命中变更的字段在列表里加红框，详情里给「上次：旧值」。
 
 ## 项目结构
 
@@ -313,7 +335,8 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
 ├── public/                   # 前端静态资源
 │   ├── index.html            # 员工登记页（带 id 参数时）/ 下载引导页（无 id）
 │   ├── admin.html            # 后台记录管理页
-│   └── login.html            # 管理员登录页
+│   ├── login.html            # 管理员登录页
+│   └── collect.exe / collect-ui.exe / collect.py   # 由 Actions 在构建时拷入镜像，仓库不含二进制
 ├── collect.ps1               # Windows PowerShell 采集器
 ├── collect.py               # macOS / Linux / UOS Python 采集器（纯标准库）
 ├── collector-src/
@@ -337,16 +360,19 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe ^
 ## 安全说明
 
 - **认证**：管理员密码用 scrypt + 16 字节随机盐哈希存储；登录态用 HMAC-SHA256 签名的 base64url Token，放在 HttpOnly + SameSite=Lax 的 Cookie 中，TTL 12 小时。所有鉴权逻辑只用 Node 内置 `crypto` 模块，零第三方依赖。
-- **权限**：前台 `/api/report`（员工上报）与 `/?id=...`（登记页）开放；后台 `/api/records`、`/api/records/:id`、`/admin`、`/admin/export` 全部需要登录。
-- **数据**：SQLite 数据库文件 `data.db` 在 `.gitignore` 中，请勿提交到仓库。
-- **传输**：默认 HTTP，**强烈建议**在 nginx 启用 HTTPS。
+- **权限**：前台 `/api/report`（员工上报）、`/api/submit`、`/api/info`、`/api/extra-fields` 与 `/?id=...`（登记页）开放；后台 `/api/records*`、`/api/admin/*`、`/admin`、`/admin/export` 全部需要登录。
+- **数据**：SQLite 数据库文件 `data.db` 在 `.gitignore` 中，请勿提交到仓库。删除记录不可撤销，生产环境请自行加备份。
+- **传输**：默认 HTTP，**强烈建议**在 nginx（或 Lucky / 反代）上启用 HTTPS；如经公网反代，建议把 `/admin*`、`/api/records*` 单独加认证或限制来源 IP，只对员工侧路径免认证。
 
 ## 采集器原理
 
-- 硬件信息：通过 WMI 查询 `Win32_ComputerSystem` / `Win32_OperatingSystem` / `Win32_BIOS` / `Win32_Processor` / `Win32_PhysicalMemory` / `Win32_DiskDrive` / `Win32_NetworkAdapterConfiguration` / `Win32_SystemEnclosure`
+- 硬件信息：通过 WMI 查询 `Win32_ComputerSystem` / `Win32_OperatingSystem` / `Win32_BIOS` / `Win32_BaseBoard` / `Win32_Processor` / `Win32_PhysicalMemory` / `Win32_DiskDrive` / `Win32_NetworkAdapterConfiguration` / `Win32_SystemEnclosure` / `Win32_VideoController`
+- 显卡：`Win32_VideoController` 枚举全部显示适配器（过滤 `Microsoft Basic Display` / `Microsoft Remote Display`），显存优先读注册表 `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}` 下的 `HardwareInformation.qwMemorySize`（WMI 的 `AdapterRAM` 是 uint32，超过 4GB 会溢出成错误值）
+- 集显/独显判定：型号名里含 Intel UHD/HD/Iris、Radeon Graphics/Vega、Apple M 归为集显；GeForce/RTX/GTX/Quadro、Radeon RX/Pro、Arc 归为独显
 - 已安装软件：枚举注册表 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*`（同时读 64 位和 32 位视图）以及 `HKCU` 下的同名键，过滤掉系统更新（KB 开头）和系统组件
 - 设备类型识别：优先看 `Win32_ComputerSystem.PCSystemType`（2 = 移动设备即笔记本），其次看 `Win32_SystemEnclosure.ChassisTypes`（8/9/10/11/12/14/18/21/30/31/32 为笔记本机箱）
 - 无需管理员权限即可运行（WMI 和注册表 HKLM 都是普通用户可读）
+- macOS 显卡用 `system_profiler SPDisplaysDataType`，Linux/UOS 用 `lspci` 里的 VGA/3D/Display 设备
 
 ## 技术栈
 
